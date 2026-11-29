@@ -500,6 +500,73 @@ class MeijuClient:
             self._pending_captcha = None
             return {"status": "authenticated", "authenticated": True}
 
+    async def login_password(self, mobile: str, password: str) -> dict[str, Any]:
+        """Authenticate with account/password; the password is never persisted."""
+        self.refresh_session()
+        generation = self._generation
+        async with self._lock:
+            self._check_generation(generation)
+            if self._access_token is not None:
+                return {"status": "authenticated", "authenticated": True}
+            self._mobile(mobile)
+            if not isinstance(password, str) or not 1 <= len(password) <= 128:
+                raise MeijuError("invalid_password", "Enter a valid Meiju account password.")
+            try:
+                encrypted_password, iam_password = protocol.password_hashes(mobile, password)
+            except UnicodeEncodeError:
+                raise MeijuError("invalid_password", "This password contains unsupported characters.") from None
+
+            # Match the public Meiju cloud protocol used by midea_auto_cloud.
+            # The raw password is not put in either request body.
+            context = protocol.RequestContext.now()
+            login_id_body = {
+                "loginAccount": mobile,
+                "type": "1",
+                "reqId": context.inner_request_id,
+                "stamp": context.stamp,
+            }
+            login_id_payload = self._payload(
+                await self._request(protocol.LOGIN_ID, login_id_body, context)
+            )
+            login_id = login_id_payload.get("loginId")
+            if not isinstance(login_id, str) or not login_id or len(login_id) > 256 or not login_id.isascii():
+                raise _malformed()
+
+            context = protocol.RequestContext.now()
+            login_body = {
+                "iotData": {
+                    "clientType": 1,
+                    "deviceId": self._client_device_id,
+                    "iampwd": iam_password,
+                    "iotAppId": "900",
+                    "loginAccount": mobile,
+                    "password": encrypted_password,
+                    "reqId": context.inner_request_id,
+                    "stamp": context.stamp,
+                },
+                "data": {"appKey": protocol.MUC_APP_KEY, "deviceId": self._client_device_id, "platform": 2},
+                "timestamp": context.stamp,
+                "stamp": context.stamp,
+            }
+            envelope = await self._request(protocol.PASSWORD_LOGIN, login_body, context, write=True)
+            self._auth_stop(_server_code(envelope))
+            payload = self._payload(envelope)
+            mdata = payload.get("mdata")
+            token = mdata.get("accessToken") if isinstance(mdata, dict) else None
+            if (
+                not isinstance(token, str)
+                or not token
+                or len(token) > 4096
+                or not all(33 <= ord(c) <= 126 for c in token)
+            ):
+                raise _malformed()
+            self._access_token = token
+            self._session_source = "memory"
+            self._validation_status = "validated"
+            self._sms_issued_to = None
+            self._pending_captcha = None
+            return {"status": "authenticated", "authenticated": True}
+
     async def _read(self, alias: str, fields: dict[str, Any]) -> dict[str, Any]:
         context = protocol.RequestContext.now()
         payload = self._payload(

@@ -22,11 +22,13 @@ import httpx
 BASE_URL = "https://mp-prod.smartmidea.net/mas/v5/app/proxy"
 SMS = "/mj/user/getSmsCode"
 LOGIN = "/v6/mj/user/register"
+LOGIN_ID = "/v1/user/login/id/get"
+PASSWORD_LOGIN = "/mj/user/login"
 HOMES = "/v2/homegroup/list/get"
 DEVICES = "/v1/appliance/home/list/get"
 STATUS = "/mjl/v1/device/status/lua/get"
 CONTROL = "/mjl/v1/device/lua/control"
-ALLOWED_ALIASES = frozenset({SMS, LOGIN, HOMES, DEVICES, STATUS, CONTROL})
+ALLOWED_ALIASES = frozenset({SMS, LOGIN, LOGIN_ID, PASSWORD_LOGIN, HOMES, DEVICES, STATUS, CONTROL})
 
 # Public application constants: midea_auto_cloud/core/cloud.py, clouds["美的美居"].
 # MUC_APP_KEY = app_key; IOT_SECRET = decoded iot_key; MAS_KEY = decoded hmac_key.
@@ -34,6 +36,7 @@ ALLOWED_ALIASES = frozenset({SMS, LOGIN, HOMES, DEVICES, STATUS, CONTROL})
 MAS_KEY = "PROD_VnoClJI9aikS8dyy"
 IOT_SECRET = "prod_secret123@muc"
 MUC_APP_KEY = "46579c15"
+LOGIN_KEY = "ad0ee21d48a64bf49f4fb583ab76e799"
 APP_VERSION = "11.7.10"
 
 
@@ -89,6 +92,16 @@ def auth_body(data: dict[str, Any], iot_data: dict[str, Any], context: RequestCo
         "reqId": context.outer_request_id,
         "stamp": context.stamp,
     }
+
+
+def password_hashes(login_id: str, password: str) -> tuple[str, str]:
+    """Return Meiju's documented-by-reference password fields; never retain input."""
+    password_sha = hashlib.sha256(password.encode("ascii")).hexdigest()
+    encrypted = hashlib.sha256(
+        (login_id + password_sha + LOGIN_KEY).encode("ascii")
+    ).hexdigest()
+    iam = hashlib.md5(hashlib.md5(password.encode("ascii")).hexdigest().encode("ascii")).hexdigest()
+    return encrypted, iam
 
 
 def signed_request(

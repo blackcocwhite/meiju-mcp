@@ -2,3 +2,6 @@
 
 .remember { display: flex; align-items: center; gap: 8px; }
 .remember input { width: auto; margin: 0; }
+.login-method { display: flex; gap: 8px; margin: 20px 0 16px; padding: 4px; border-radius: 10px; background: #f1f5f2; }
+.method-button { flex: 1; min-height: 38px; background: transparent; color: #60736b; }
+.method-button.active { background: white; color: #286c50; box-shadow: 0 1px 4px #18353618; }

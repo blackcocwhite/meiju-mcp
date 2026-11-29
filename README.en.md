@@ -10,7 +10,7 @@ Use your own Meiju account to let an AI agent find air conditioners by home, roo
 
 ## What it does
 
-- Opens a local browser login page for the user to enter their phone number, SMS code and, when required, image CAPTCHA on the same computer as the MCP service.
+- Opens a local browser login page on the same computer as the MCP service. Users can enter a phone number and SMS code, or choose account/password login; SMS login may require an image CAPTCHA.
 - Lists account-bound devices and reads power, setpoint, indoor temperature, mode, fan speed and candidate capabilities. Unknown fields remain unknown.
 - Helps an agent resolve the target from home, room and device names, asking when the target is ambiguous.
 - Provides experimental power, 17–30°C half-degree setpoints, mode and fan controls. Each write checks current device membership and state, sends once, and reads back once. Uncertain writes are not retried automatically.
@@ -111,8 +111,10 @@ These examples explain interaction, not hardware validation of every control com
 
 ## Login and data protection
 
-- Login links expire and work on the service's computer. Phone numbers and verification codes are entered in the page and are not saved in the session file.
+- Python login links expire and work on the service's computer. Phone numbers, passwords and verification codes are entered in the page and are not saved in the session file.
 - The published v0.2.1 uses process-memory sessions. Persistence on `main` is unreleased and requires explicitly selecting “remember this computer”.
+- Phone number, password and SMS code are entered only on the local page. Password login derives the request fields using the public Meiju cloud protocol and never saves the account password; opt-in persistence saves only the encrypted session.
+- Account/password login is an unreleased feature based on a public community protocol and has not completed real-account compatibility validation. Switch back to SMS if the service or account does not support it.
 - Saved payloads contain an encrypted access token and client device identifier. AES-256-GCM protects the file; its key is in the OS credential store. There is no plaintext/file-password fallback.
 - Go uses a stable profile identity to locate keys across explicit directory migration. Migrate a stopped, consistent profile; do not run its copies as concurrent writers.
 - Normal Go calls suppress credential dialogs. If authorization is needed, they return an error; an operator can explicitly authorize after understanding why, rather than triggering repeated prompts.

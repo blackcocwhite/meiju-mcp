@@ -17,6 +17,7 @@ from aiohttp import web
 FLOW_TTL = 600.0
 SMS_COOLDOWN = 60.0
 MAX_CAPTCHA_ATTEMPTS = 3
+MAX_PASSWORD_ATTEMPTS = 5
 MAX_BODY_BYTES = 8192
 REQUEST_TIMEOUT = 30.0
 _STATIC = Path(__file__).with_name("static")
@@ -49,6 +50,8 @@ class LoginClient(Protocol):
 
     async def verify_sms(self, mobile: str, code: str) -> dict[str, Any]: ...
 
+    async def login_password(self, mobile: str, password: str) -> dict[str, Any]: ...
+
     async def logout(self) -> None: ...
 
     def finish_login(self, remember: bool) -> dict[str, Any]: ...
@@ -63,6 +66,7 @@ class _Flow:
     sms_mobile: str | None = None
     captcha_mobile: str | None = None
     captcha_attempts: int = 0
+    password_attempts: int = 0
 
 
 def _error(code: str, message: str, status: int = 400, **extra: Any) -> web.Response:
@@ -120,6 +124,7 @@ class LoginPortal:
         app.router.add_get("/login.js", self._javascript)
         app.router.add_post("/api/sms", self._request_sms)
         app.router.add_post("/api/login", self._verify_sms)
+        app.router.add_post("/api/password", self._login_password)
         runner = web.AppRunner(app, access_log=None, logger=_HTTP_LOGGER)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -341,6 +346,48 @@ class LoginPortal:
                 )
             return web.json_response({"status": "authenticated", "message": message, **saved})
 
+    async def _login_password(self, request: web.Request) -> web.Response:
+        async with self._lock:
+            flow = self._authorize(request)
+            if isinstance(flow, web.Response):
+                return flow
+            body = await self._body(request, {"mobile", "password", "remember"})
+            if isinstance(body, web.Response):
+                return body
+            flow = self._authorize(request)
+            if isinstance(flow, web.Response):
+                return flow
+            mobile, password = body.get("mobile", ""), body.get("password", "")
+            if not _MOBILE.fullmatch(mobile) or not password or len(password) > 128:
+                return _error("invalid_input", "请输入有效手机号和美居账号密码。")
+            if flow.password_attempts >= MAX_PASSWORD_ATTEMPTS:
+                return _error("too_many_attempts", "登录尝试次数过多，请返回 AI 客户端重新发起登录。", 429)
+            flow.password_attempts += 1
+            try:
+                async with asyncio.timeout(REQUEST_TIMEOUT):
+                    await self._client.login_password(mobile, password)
+            except Exception as exc:
+                return self._client_error(exc)
+            if flow.expires_at <= time.monotonic():
+                self._flow = None
+                await self._client.discard_login()
+                return _error("flow_expired", "登录链接已失效，请返回 AI 客户端重新发起登录。", 410)
+            if not self._client.auth_status().get("authenticated"):
+                return _error("login_failed", "登录未完成，请检查账号密码后重试。", 401)
+            try:
+                saved = self._client.finish_login(body.get("remember", False))
+            except Exception as exc:
+                return self._client_error(exc)
+            self._flow = None
+            message = "美居登录成功，可以关闭此页面。"
+            if body.get("remember"):
+                message = (
+                    "美居登录成功，已安全记住这台电脑。重启 MCP 后可恢复登录。"
+                    if saved.get("persistence_status") == "saved"
+                    else "本次已登录，但未能安全保存登录态；重启后需要重新登录。"
+                )
+            return web.json_response({"status": "authenticated", "message": message, **saved})
+
     @staticmethod
     def _client_error(exc: Exception, **extra: Any) -> web.Response:
         # Deliberately map only machine codes; never trust raw upstream messages.
@@ -349,6 +396,7 @@ class LoginPortal:
             "invalid_code": "验证码有误或已过期，请检查后重试。",
             "invalid_sms_code": "短信验证码有误或已过期，请检查后重试。",
             "invalid_mobile": "请输入有效的美居账号手机号。",
+            "invalid_password": "请输入有效的美居账号密码。",
             "captcha_invalid": "图形验证码有误，请检查后重试。",
             "invalid_captcha": "图形验证码有误，请检查后重试。",
             "rate_limited": "请求过于频繁，请稍后重试。",
@@ -360,6 +408,7 @@ class LoginPortal:
             "sms_not_requested": "请先发送短信验证码，再登录。",
             "session_changed": "账号状态已变更，请返回 AI 客户端重新发起登录。",
             "session_expired": "登录状态已过期，请返回 AI 客户端重新发起登录。",
+            "server_rejected": "美居服务未接受账号密码登录，请检查账号密码或改用短信验证码。",
         }
         if isinstance(code, str) and code in messages:
             return _error(code, messages[code], 400, **extra)

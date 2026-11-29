@@ -4,6 +4,11 @@
   history.replaceState(null, "", location.pathname);
   const form = document.querySelector("#login-form");
   const mobile = document.querySelector("#mobile");
+  const password = document.querySelector("#password");
+  const smsSection = document.querySelector("#sms-section");
+  const passwordSection = document.querySelector("#password-section");
+  const smsModeButton = document.querySelector("#sms-mode");
+  const passwordModeButton = document.querySelector("#password-mode");
   const remember = document.querySelector("#remember");
   const code = document.querySelector("#code");
   const captcha = document.querySelector("#captcha");
@@ -16,6 +21,7 @@
   let done = false;
   let until = 0;
   let challenge = false;
+  let mode = "sms";
   function show(message, kind = "info") {
     status.textContent = message;
     status.dataset.kind = kind;
@@ -26,7 +32,7 @@
     send.disabled = busy || done || (!challenge && seconds > 0);
     login.disabled = busy || done;
     mobile.disabled = busy || done || challenge;
-    code.disabled = captcha.disabled = remember.disabled = busy || done;
+    code.disabled = captcha.disabled = password.disabled = remember.disabled = busy || done;
   }
   function stop(message, success = false) {
     done = true;
@@ -111,19 +117,43 @@
       if (!done) (challenge ? captcha : code).focus();
     }
   });
+  function selectMode(next) {
+    if (busy || done) return;
+    mode = next;
+    challenge = false;
+    captcha.value = "";
+    captchaImage.removeAttribute("src");
+    captchaSection.hidden = true;
+    const sms = mode === "sms";
+    smsSection.hidden = !sms;
+    passwordSection.hidden = sms;
+    code.required = sms;
+    password.required = !sms;
+    smsModeButton.classList.toggle("active", sms);
+    passwordModeButton.classList.toggle("active", !sms);
+    smsModeButton.setAttribute("aria-selected", String(sms));
+    passwordModeButton.setAttribute("aria-selected", String(!sms));
+    show("");
+    refresh();
+  }
+  smsModeButton.addEventListener("click", () => selectMode("sms"));
+  passwordModeButton.addEventListener("click", () => selectMode("password"));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (busy || done || !form.reportValidity()) return;
     busy = true;
     refresh();
-    show("正在登录美居…");
+    show(mode === "sms" ? "正在登录美居…" : "正在使用账号密码登录美居…");
     try {
-      const result = await post("/api/login", {mobile: mobile.value.trim(), code: code.value.trim(), remember: remember.checked});
+      const result = mode === "sms"
+        ? await post("/api/login", {mobile: mobile.value.trim(), code: code.value.trim(), remember: remember.checked})
+        : await post("/api/password", {mobile: mobile.value.trim(), password: password.value, remember: remember.checked});
       if (result.status === "authenticated") stop(result.message || "美居登录成功，可以关闭此页面。", true);
     } catch (error) {
       show(error.message, "error");
     } finally {
       code.value = "";
+      password.value = "";
       busy = false;
       refresh();
     }
