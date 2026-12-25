@@ -605,7 +605,9 @@ class MeijuClient:
             )
         return device
 
-    async def _state(self, device_id: str) -> dict[str, Any]:
+    # meiju-ac-plus v1
+    # meiju-beep-option v1.1
+    async def _state(self, device_id: str, bindings=None) -> dict[str, Any]:
         device = self._device(device_id)
         payload = await self._read(
             protocol.STATUS, {"applianceCode": device.server_id, "command": {"query": {}}}
@@ -614,7 +616,7 @@ class MeijuClient:
             raise MeijuError("empty_status", "The cloud returned no state fields.")
         return {
             "device_id": device_id,
-            **profiles.parse_state(payload),
+            **profiles.parse_state(payload, bindings),
             "source": "cloud",
             "freshness": "unknown",
             "received_at": datetime.now(timezone.utc).isoformat(),
@@ -634,7 +636,15 @@ class MeijuClient:
         async with self._lock:
             self._check_generation(generation)
             state = await self._state(device_id)
-            return {"device_id": device_id, **profiles.capabilities(state)}
+            result = {"device_id": device_id, **profiles.capabilities(state)}
+            result["extension_version"] = "ac-plus-1.1"
+            if profiles.per_command_beep(self._device(device_id).public.get("model"), state):
+                result["command_options"] = {"beep": {
+                    "values": [True, False], "scope": "this_command_only", "experimental": True,
+                    "readable": False, "requires_other_control": True,
+                    "note": "仅在用户明确要求时，随另一项控制尝试指定本次提示音。不能单发、回读或保证生效。"
+                }}
+            return result
 
     async def control(
         self,
@@ -644,6 +654,7 @@ class MeijuClient:
         target_temperature: float | None = None,
         mode: str | None = None,
         fan_speed: str | None = None,
+        **switches: bool | None,
     ) -> dict[str, Any]:
         self.refresh_session()
         generation = self._generation
@@ -651,76 +662,121 @@ class MeijuClient:
             self._check_generation(generation)
             try:
                 changes = profiles.validate_changes(
-                    power=power, target_temperature=target_temperature, mode=mode, fan_speed=fan_speed
+                    power=power, target_temperature=target_temperature, mode=mode, fan_speed=fan_speed, **switches
                 )
             except ValueError:
                 raise MeijuError(
                     "invalid_control",
                     "Supply valid candidate controls: temperature 17–30°C in 0.5°C steps, "
-                    "power boolean, a listed mode or fan speed; at least one field is required.",
+                    "a listed mode or fan speed, or a boolean switch. Supply at least one field.",
                 ) from None
             self._device(device_id)
             await self._refresh_devices()
             device = self._device(device_id)
-            state = await self._state(device_id)
-            if any(state.get(field) is None for field in changes):
-                raise MeijuError(
-                    "unobserved_field",
-                    "A requested field is unrecognized in the fresh cloud state; no write sent.",
-                )
-            context = protocol.RequestContext.now()
-            envelope = await self._request(
-                protocol.CONTROL,
-                {
-                    "applianceCode": device.server_id,
-                    "command": {"control": profiles.control_fields(changes)},
-                    "reqId": context.outer_request_id,
-                    "stamp": context.stamp,
-                },
-                context,
-                authenticated=True,
-                write=True,
-            )
-            code = _server_code(envelope)
-            # Unlike read/login, the write contract accepts only numerical zero.
-            if re.fullmatch(r"[+-]?[0-9]{1,16}", code) is None:
-                raise MeijuError(
-                    "write_uncertain",
-                    "The write acknowledgement was malformed; read status before retrying.",
-                    True,
-                )
-            if int(code) != 0:
-                self._invalidate_expired_session(code)
-                raise _rejection(code)
-            if "data" in envelope and envelope["data"] is None:
-                raise MeijuError(
-                    "write_uncertain",
-                    "The write acknowledgement was malformed; read status before retrying.",
-                    True,
-                )
             try:
-                readback = await self._state(device_id)
-                matches = [
-                    None if readback.get(field) is None else readback[field] == value
-                    for field, value in changes.items()
-                ]
-                verification = (
-                    "unavailable" if None in matches else "cloud_match" if all(matches) else "cloud_differs"
-                )
-                readback_error = None
-            except MeijuError as error:
-                readback, verification, readback_error = None, "unavailable", error.as_dict()
-            except asyncio.CancelledError:
-                raise MeijuError(
-                    "write_uncertain", "The write was acknowledged but its readback was interrupted.", True
-                ) from None
-            return {
-                "device_id": device_id,
-                "acknowledged": True,
-                "requested": changes,
-                "verification": verification,
-                "readback": readback,
-                "readback_error": readback_error,
-                "execution_verified": False,
-                "message": "A cloud ACK and possibly cached readback do not verify physical device execution.",
-            }
+                with profiles._feature_lock(changes):
+                    return await self._apply_checked(device_id, device, changes)
+            except TimeoutError as exc:
+                from filelock import Timeout as LockTimeout
+                if not isinstance(exc, LockTimeout):
+                    raise
+                raise MeijuError("display_busy", "另一个会话正在操作屏显，请稍后查询。") from None
+
+    async def _apply_checked(self, device_id, device, changes):
+        bindings = {}
+        state = await self._state(device_id, bindings)
+        requested = dict(changes)
+        one_shot = "beep" in changes and profiles.per_command_beep(device.public.get("model"), state)
+        if one_shot:
+            changes = {k: v for k, v in requested.items() if k != "beep"}
+            if not changes:
+                raise MeijuError("beep_needs_action", "只允许随用户另行指定的操作发送本次提示音选项。未发送，请勿代选其他动作。")
+        missing = [k for k in changes if k in profiles._SWITCHES and
+                   (state.get(k) is None or k not in bindings)]
+        if missing:
+            raise MeijuError("unobserved_field", "云端未返回可识别的开关，整组未发送：" + ", ".join(missing))
+        if changes.get("aux_heat") and (changes.get("mode", state.get("mode")) != "heat"
+                                        or changes.get("power") is False):
+            raise MeijuError("heat_required", "仅在制热模式下允许开启电辅热，未改变运行模式。")
+        if sum(changes.get(k) is True for k in ("turbo", "eco", "sleep")) > 1:
+            raise MeijuError("mode_conflict", "请分别选择强劲、ECO 或睡眠，不能同时开启多项。")
+        if any(state.get(field) is None for field in changes):
+            raise MeijuError(
+                "unobserved_field",
+                "A requested field is unrecognized in the fresh cloud state; no write sent.",
+            )
+        # Some display controls flip on every non-null value.
+        outgoing = dict(changes)
+        if "screen_display" in changes and state["screen_display"] == changes["screen_display"]:
+            del outgoing["screen_display"]
+        if not outgoing:
+            return {"device_id": device_id, "requested": requested, "sent": False,
+                    "acknowledged": False, "verification": "cloud_match",
+                    "readback": state, "execution_verified": False,
+                    "message": "云端显示屏显已是目标状态，未发送翻转指令及附带选项。"}
+        fields = profiles.control_fields(outgoing, bindings)
+        if one_shot:
+            # One bit on the accompanying command. Do not issue a second write or retry.
+            fields["buzzer"] = "on" if requested["beep"] else "off"
+        context = protocol.RequestContext.now()
+        envelope = await self._request(
+            protocol.CONTROL,
+            {
+                "applianceCode": device.server_id,
+                "command": {"control": fields},
+                "reqId": context.outer_request_id,
+                "stamp": context.stamp,
+            },
+            context,
+            authenticated=True,
+            write=True,
+        )
+        code = _server_code(envelope)
+        # Unlike read/login, the write contract accepts only numerical zero.
+        if re.fullmatch(r"[+-]?[0-9]{1,16}", code) is None:
+            raise MeijuError(
+                "write_uncertain",
+                "The write acknowledgement was malformed; read status before retrying.",
+                True,
+            )
+        if int(code) != 0:
+            self._invalidate_expired_session(code)
+            raise _rejection(code)
+        if "data" in envelope and envelope["data"] is None:
+            raise MeijuError(
+                "write_uncertain",
+                "The write acknowledgement was malformed; read status before retrying.",
+                True,
+            )
+        try:
+            readback = await self._state(device_id)
+            matches = [
+                None if readback.get(field) is None else readback[field] == value
+                for field, value in changes.items()
+            ]
+            verification = (
+                "unavailable" if None in matches else "cloud_match" if all(matches) else "cloud_differs"
+            )
+            readback_error = None
+        except MeijuError as error:
+            readback, verification, readback_error = None, "unavailable", error.as_dict()
+        except asyncio.CancelledError:
+            raise MeijuError(
+                "write_uncertain", "The write was acknowledged but its readback was interrupted.", True
+            ) from None
+        return {
+            "device_id": device_id,
+            "sent": True,
+            "submitted_fields": list(outgoing) + (["beep"] if one_shot else []),
+            "verification_scope": list(changes),
+            "unverified_options": ["beep"] if one_shot else [],
+            "beep_scope": "this_command_only" if one_shot else None,
+            "acknowledged": True,
+            "requested": requested,
+            "verification": verification,
+            "readback": readback,
+            "readback_error": readback_error,
+            "execution_verified": False,
+            "message": ("回读仅针对其他设置。本次提示音选项已提交，无法确认是否生效或是否持久。不要重试。"
+                        if one_shot else "Cloud readback alone does not verify physical execution."),
+        }
